@@ -18,6 +18,7 @@ type recorder struct {
 	cmds    []string
 	failAdd bool
 	deleted []string
+	streams []string // the stream of each XADD
 }
 
 func (r *recorder) DialHook(next redis.DialHook) redis.DialHook {
@@ -35,6 +36,9 @@ func (r *recorder) note(c redis.Cmder) error {
 		for _, a := range c.Args()[1:] {
 			r.deleted = append(r.deleted, a.(string))
 		}
+	}
+	if name == "xadd" {
+		r.streams = append(r.streams, c.Args()[1].(string))
 	}
 	if name == "xadd" && r.failAdd {
 		return errors.New("xadd refused")

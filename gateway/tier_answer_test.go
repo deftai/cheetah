@@ -2,43 +2,32 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/gofiber/fiber/v2"
-	"github.com/redis/go-redis/v9"
 )
 
-// The enqueue answers carry the tier the router picked, because a billing layer
-// in front of the gateway prices a job by it and cannot know it in advance.
+// The scrape and extract enqueue answers carry the tier the router picked, because
+// an upstream layer such as billing prices a job by it and cannot know it in
+// advance: the REST 202 answers and the MCP scrape and extract tool results. The
+// get_repository_content and extract_transcript tool results carry it too, but
+// need a platform host (DNS) or a live transcript worker, so they are not covered
+// here. Crawl answers do not carry it yet.
 
-// noRedis answers every Redis command with success, without a connection, so a
-// handler can be driven to its 202 with no Redis (and, with IP-literal URLs, no
-// DNS).
-type noRedis struct{}
-
-func (noRedis) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (noRedis) ProcessHook(redis.ProcessHook) redis.ProcessHook {
-	return func(context.Context, redis.Cmder) error { return nil }
-}
-func (noRedis) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return func(context.Context, []redis.Cmder) error { return nil }
-}
-
-func tierTestApp() *fiber.App {
-	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
-	rdb.AddHook(noRedis{})
+// tierTestApp is the gateway with a plan that allows every tier, on a queue that
+// records its commands and needs no Redis.
+func tierTestApp() (*fiber.App, *recorder) {
+	q, rec := recordingQueue(false)
 	cfg := Config{APIKeys: []string{"test-key-123"}, Port: "3000", AIEndpointURL: "https://ai.example.com/v1"}
 	plan := Plan{Name: "pro", CanExtract: true, MaxRatePerMinute: 100, AllowedTiers: []string{"fast", "browser", "stealth"}}
-	return NewApp(cfg, &QueueClient{rdb: rdb}, WithPlanLoader(&stubPlanLoader{plan: plan}))
+	return NewApp(cfg, q, WithPlanLoader(&stubPlanLoader{plan: plan})), rec
 }
 
-func post(t *testing.T, app *fiber.App, path, body string) (int, []byte) {
+func postJSON(t *testing.T, app *fiber.App, path, body string) (int, []byte) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -57,20 +46,29 @@ const (
 	// routed to the browser tier; anything else here is fast.
 	fastURL    = "http://93.184.216.34/page"
 	browserURL = "http://93.184.216.34/app/home"
+	schemaJSON = `{"type":"object"}`
 )
 
+// wantQueuedOn checks that the job went to the stream for the tier it reports.
+func wantQueuedOn(t *testing.T, rec *recorder, tier string) {
+	t.Helper()
+	if want := StreamForTier(Tier(tier)); len(rec.streams) != 1 || rec.streams[0] != want {
+		t.Errorf("streams = %v, want one job on %s (the %s tier's stream)", rec.streams, want, tier)
+	}
+}
+
 func TestRESTEnqueueAnswersCarryTheTier(t *testing.T) {
-	app := tierTestApp()
 	for name, tc := range map[string]struct {
 		path, body, want string
 	}{
 		"scrape, fast":     {"/v1/scrape", `{"url":"` + fastURL + `"}`, "fast"},
 		"scrape, browser":  {"/v1/scrape", `{"url":"` + browserURL + `"}`, "browser"},
-		"extract, fast":    {"/v1/extract", `{"url":"` + fastURL + `","extract_schema":{"type":"object"}}`, "fast"},
-		"extract, browser": {"/v1/extract", `{"url":"` + browserURL + `","extract_schema":{"type":"object"}}`, "browser"},
+		"extract, fast":    {"/v1/extract", `{"url":"` + fastURL + `","extract_schema":` + schemaJSON + `}`, "fast"},
+		"extract, browser": {"/v1/extract", `{"url":"` + browserURL + `","extract_schema":` + schemaJSON + `}`, "browser"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			code, out := post(t, app, tc.path, tc.body)
+			app, rec := tierTestApp()
+			code, out := postJSON(t, app, tc.path, tc.body)
 			if code != http.StatusAccepted {
 				t.Fatalf("status %d: %s", code, out)
 			}
@@ -81,69 +79,63 @@ func TestRESTEnqueueAnswersCarryTheTier(t *testing.T) {
 			if !got.Success || got.JobID == "" || got.Tier != tc.want {
 				t.Errorf("answer = %+v, want a job on the %s tier", got, tc.want)
 			}
+			wantQueuedOn(t, rec, tc.want)
 		})
 	}
-}
-
-// toolResult decodes the JSON text of an MCP tool result.
-func toolResult(t *testing.T, out []byte) map[string]interface{} {
-	t.Helper()
-	var resp struct {
-		Result struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil || len(resp.Result.Content) == 0 {
-		t.Fatalf("not a tool result: %s (%v)", out, err)
-	}
-	if resp.Result.IsError {
-		t.Fatalf("tool error: %s", resp.Result.Content[0].Text)
-	}
-	var tool map[string]interface{}
-	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &tool); err != nil {
-		t.Fatalf("tool text is not JSON: %s", resp.Result.Content[0].Text)
-	}
-	return tool
 }
 
 func TestMCPJobAnswersCarryTheTier(t *testing.T) {
-	app := tierTestApp()
-	call := func(name, args string) string {
-		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":` + args + `}}`
-	}
 	for name, tc := range map[string]struct {
-		body, want string
+		tool string
+		args map[string]interface{}
+		want string
 	}{
-		"scrape, fast":     {call("scrape", `{"url":"`+fastURL+`"}`), "fast"},
-		"scrape, browser":  {call("scrape", `{"url":"`+browserURL+`"}`), "browser"},
-		"extract, fast":    {call("extract", `{"url":"`+fastURL+`","extract_schema":{"type":"object"}}`), "fast"},
-		"extract, browser": {call("extract", `{"url":"`+browserURL+`","extract_schema":{"type":"object"}}`), "browser"},
+		"scrape, fast":     {"scrape", map[string]interface{}{"url": fastURL}, "fast"},
+		"scrape, browser":  {"scrape", map[string]interface{}{"url": browserURL}, "browser"},
+		"extract, fast":    {"extract", map[string]interface{}{"url": fastURL, "extract_schema": json.RawMessage(schemaJSON)}, "fast"},
+		"extract, browser": {"extract", map[string]interface{}{"url": browserURL, "extract_schema": json.RawMessage(schemaJSON)}, "browser"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			code, out := post(t, app, "/v1/mcp", tc.body)
-			if code != http.StatusOK {
-				t.Fatalf("status %d: %s", code, out)
+			app, rec := tierTestApp()
+			body := mcpRequest("tools/call", 1, map[string]interface{}{"name": tc.tool, "arguments": tc.args})
+			resp, result := postMCP(t, app, body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status %d: %v", resp.StatusCode, result)
 			}
-			tool := toolResult(t, out)
+			text, isError := toolResultText(t, result)
+			if isError {
+				t.Fatalf("tool error: %s", text)
+			}
+			var tool map[string]interface{}
+			if err := json.Unmarshal([]byte(text), &tool); err != nil {
+				t.Fatalf("tool text is not JSON: %s", text)
+			}
 			if tool["job_id"] == nil || tool["tier"] != tc.want {
 				t.Errorf("tool result = %v, want a job on the %s tier", tool, tc.want)
 			}
+			wantQueuedOn(t, rec, tc.want)
 		})
 	}
 }
 
-// The tier is the field a billing layer reads, so it must not depend on the
-// answer's other fields: it is a plain string, omitted only when unset.
+// tier is serialized as a plain string, and omitted only when unset.
 func TestEnqueueResponseTierJSON(t *testing.T) {
-	b, _ := json.Marshal(EnqueueResponse{Success: true, JobID: "j", Tier: "browser"})
-	if !strings.Contains(string(b), `"tier":"browser"`) {
-		t.Errorf("tier missing: %s", b)
-	}
-	b, _ = json.Marshal(EnqueueResponse{Success: true, JobID: "j"})
-	if strings.Contains(string(b), "tier") {
-		t.Errorf("an unset tier should be omitted: %s", b)
+	for name, tc := range map[string]struct {
+		in      EnqueueResponse
+		want    string
+		present bool
+	}{
+		"set":   {EnqueueResponse{Success: true, JobID: "j", Tier: "browser"}, "browser", true},
+		"unset": {EnqueueResponse{Success: true, JobID: "j"}, "", false},
+	} {
+		b, _ := json.Marshal(tc.in)
+		var m map[string]interface{}
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := m["tier"]
+		if ok != tc.present || (ok && got != tc.want) {
+			t.Errorf("%s: tier = %v (present %v), want %q (present %v): %s", name, got, ok, tc.want, tc.present, b)
+		}
 	}
 }
