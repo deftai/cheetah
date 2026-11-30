@@ -255,6 +255,7 @@ func handleScrape(queue *QueueClient) fiber.Handler {
 		return c.Status(fiber.StatusAccepted).JSON(EnqueueResponse{
 			Success: true,
 			JobID:   jobID,
+			Tier:    string(decision.Tier),
 		})
 	}
 }
@@ -443,6 +444,7 @@ func handleExtract(queue *QueueClient, aiEndpoint string) fiber.Handler {
 		return c.Status(fiber.StatusAccepted).JSON(EnqueueResponse{
 			Success: true,
 			JobID:   jobID,
+			Tier:    string(decision.Tier),
 		})
 	}
 }
