@@ -29,13 +29,16 @@ const (
 )
 
 // SignProxyPlan returns the hex HMAC-SHA256 over the owner hash, the
-// base64-encoded plan JSON, the unix timestamp, and the request method and
-// URI, so a captured header set cannot be replayed against another endpoint.
-// Mirrored in cheetah-cloud billing/proxysign.go; both are pinned by the same
-// golden vector in their tests.
-func SignProxyPlan(secret, owner, planB64, timestamp, method, uri string) string {
+// base64-encoded plan JSON, the unix timestamp, the request method and URI, and
+// the hex SHA-256 of the request body, so a captured header set cannot be
+// replayed against another endpoint or carry a different body. body is the
+// raw bytes as forwarded (nil and empty hash the same). Mirrored in
+// cheetah-cloud billing/proxysign.go; both are pinned by the same golden
+// vectors in their tests.
+func SignProxyPlan(secret, owner, planB64, timestamp, method, uri string, body []byte) string {
+	bodySum := sha256.Sum256(body)
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(owner + "\n" + planB64 + "\n" + timestamp + "\n" + method + "\n" + uri))
+	mac.Write([]byte(owner + "\n" + planB64 + "\n" + timestamp + "\n" + method + "\n" + uri + "\n" + hex.EncodeToString(bodySum[:])))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -119,7 +122,9 @@ func TrustedProxyPlan(secret string) fiber.Handler {
 			return c.Next() // not proxied; the normal case for direct callers
 		}
 
-		want := SignProxyPlan(secret, owner, planB64, ts, c.Method(), c.OriginalURL())
+		// BodyRaw, not Body: Body decodes a Content-Encoding, and the proxy signs
+		// the bytes it forwarded (it refuses encoded bodies outright, G-16).
+		want := SignProxyPlan(secret, owner, planB64, ts, c.Method(), c.OriginalURL(), c.BodyRaw())
 		if !hmac.Equal([]byte(want), []byte(sig)) {
 			return ignoreProxyPlan(c, rejectBadSignature)
 		}
