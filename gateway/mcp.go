@@ -299,7 +299,7 @@ func mcpScrape(c *fiber.Ctx, rpc jsonrpcRequest, params toolCallParams, queue *Q
 	}
 
 	LogRouteDecision(jobID, args.URL, decision)
-	return mcpToolSuccess(c, rpc, map[string]interface{}{"success": true, "job_id": jobID})
+	return mcpToolSuccess(c, rpc, map[string]interface{}{"success": true, "job_id": jobID, "tier": string(decision.Tier)})
 }
 
 // platformTool describes an MCP tool that serves one platform's URLs through
@@ -542,7 +542,7 @@ func mcpPlatformTool(c *fiber.Ctx, rpc jsonrpcRequest, params toolCallParams, qu
 	}
 
 	LogRouteDecision(jobID, args.URL, decision)
-	return mcpToolSuccess(c, rpc, map[string]interface{}{"success": true, "job_id": jobID, "strategy": decision.Strategy})
+	return mcpToolSuccess(c, rpc, map[string]interface{}{"success": true, "job_id": jobID, "tier": string(decision.Tier), "strategy": decision.Strategy})
 }
 
 // transcriptWorkerGate is the refusal for a liveness answer, or "" when the job
@@ -625,6 +625,7 @@ func mcpTranscript(c *fiber.Ctx, rpc jsonrpcRequest, params toolCallParams, queu
 	return mcpToolSuccess(c, rpc, map[string]interface{}{
 		"success":  true,
 		"job_id":   jobID,
+		"tier":     string(TierFast),
 		"strategy": StrategyYouTubeTranscript,
 		"video_id": videoID,
 	})
@@ -755,7 +756,7 @@ func mcpExtract(c *fiber.Ctx, rpc jsonrpcRequest, params toolCallParams, queue *
 	}
 
 	LogRouteDecision(jobID, args.URL, decision)
-	return mcpToolSuccess(c, rpc, map[string]interface{}{"success": true, "job_id": jobID})
+	return mcpToolSuccess(c, rpc, map[string]interface{}{"success": true, "job_id": jobID, "tier": string(decision.Tier)})
 }
 
 func mcpToolSuccess(c *fiber.Ctx, rpc jsonrpcRequest, data interface{}) error {

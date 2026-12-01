@@ -112,4 +112,10 @@ type ErrorResponse struct {
 type EnqueueResponse struct {
 	Success bool   `json:"success"`
 	JobID   string `json:"job_id"`
+	// Tier is the tier the job was routed to ("fast", "browser" or "stealth"). The
+	// router picks it from the URL, so a caller cannot know it in advance; an
+	// upstream layer such as billing reads it to price the job. EnqueueResponse is
+	// the scrape and extract answer; a crawl answers with CrawlResponse, which does
+	// not carry it yet.
+	Tier string `json:"tier,omitempty"`
 }
